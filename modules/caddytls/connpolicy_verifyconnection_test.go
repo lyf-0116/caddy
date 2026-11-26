@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -157,6 +158,9 @@ func TestClientAuthenticationVerifyModesNeedTrustPool(t *testing.T) {
 	// verifiers are loaded by the connection policy, so set both fields like a provisioned config
 	verifiersRaw := []json.RawMessage{json.RawMessage(`{"verifier":"leaf"}`)}
 	verifiers := []ClientCertificateVerifier{LeafCertClientAuth{trustedLeafCerts: []*x509.Certificate{issueTestCert(t, nil, 0).Leaf}}}
+	ca := issueTestCert(t, nil, 0)
+	trustedLeaf := issueTestCert(t, &ca, x509.ExtKeyUsageClientAuth)
+	trustedLeafDER := base64.StdEncoding.EncodeToString(trustedLeaf.Certificate[0])
 	customPool := json.RawMessage(`{"provider":"inline","trusted_ca_certs":["` + test_der_1 + `"]}`)
 	systemPool := json.RawMessage(`{"provider":"system"}`)
 
@@ -176,7 +180,7 @@ func TestClientAuthenticationVerifyModesNeedTrustPool(t *testing.T) {
 		{clientauth: ClientAuthentication{Mode: "request"}, want: tls.RequestClientCert},
 		{clientauth: ClientAuthentication{Mode: "require"}, want: tls.RequireAnyClientCert},
 		{clientauth: ClientAuthentication{VerifiersRaw: verifiersRaw, verifiers: verifiers}, want: tls.RequireAnyClientCert},
-		{clientauth: ClientAuthentication{TrustedLeafCerts: []string{test_der_1}}, want: tls.RequireAnyClientCert},
+		{clientauth: ClientAuthentication{TrustedLeafCerts: []string{trustedLeafDER}}, want: tls.RequireAnyClientCert},
 	} {
 		if err := tc.clientauth.provision(ctx); err != nil {
 			t.Fatalf("Test %d: provisioning: %v", i, err)
@@ -240,6 +244,61 @@ func TestClientAuthenticationVerifierOnlyHandshake(t *testing.T) {
 	}
 }
 
+func TestLeafCertClientAuthRejectsInvalidFixedLeaves(t *testing.T) {
+	now := time.Now()
+	selfSigned := issueTestCertWith(t, nil, false, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, now.Add(-time.Hour), now.Add(time.Hour))
+	unrestricted := issueTestCertWith(t, nil, false, nil, now.Add(-time.Hour), now.Add(time.Hour))
+	expired := issueTestCertWith(t, nil, false, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, now.Add(-2*time.Hour), now.Add(-time.Hour))
+	notYetValid := issueTestCertWith(t, nil, false, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, now.Add(time.Hour), now.Add(2*time.Hour))
+	serverOnly := issueTestCertWith(t, nil, false, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(time.Hour))
+	ca := issueTestCertWith(t, nil, true, nil, now.Add(-time.Hour), now.Add(time.Hour))
+
+	for _, tc := range []struct {
+		name    string
+		cert    tls.Certificate
+		wantErr bool
+	}{
+		{name: "self-signed client leaf", cert: selfSigned},
+		{name: "leaf without EKU", cert: unrestricted},
+		{name: "expired leaf", cert: expired, wantErr: true},
+		{name: "not yet valid leaf", cert: notYetValid, wantErr: true},
+		{name: "server-only leaf", cert: serverOnly, wantErr: true},
+		{name: "CA certificate", cert: ca, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			verifier := LeafCertClientAuth{trustedLeafCerts: []*x509.Certificate{tc.cert.Leaf}}
+			err := verifier.VerifyClientCertificate(tc.cert.Certificate, nil)
+			if tc.wantErr && err == nil {
+				t.Fatal("expected verification to fail, but it succeeded")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected verification error: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateTrustedLeafCertificate(t *testing.T) {
+	now := time.Now()
+	leaf := issueTestCertWith(t, nil, false, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, now.Add(-time.Hour), now.Add(time.Hour))
+	expired := issueTestCertWith(t, nil, false, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, now.Add(-2*time.Hour), now.Add(-time.Hour))
+	serverOnly := issueTestCertWith(t, nil, false, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(time.Hour))
+	ca := issueTestCertWith(t, nil, true, nil, now.Add(-time.Hour), now.Add(time.Hour))
+
+	if err := validateTrustedLeafCertificate(leaf.Leaf); err != nil {
+		t.Errorf("self-signed client leaf should be accepted: %v", err)
+	}
+	if err := validateTrustedLeafCertificate(expired.Leaf); err != nil {
+		t.Errorf("expired leaf should only be rejected at handshake time: %v", err)
+	}
+	if err := validateTrustedLeafCertificate(serverOnly.Leaf); err == nil {
+		t.Error("server-only leaf should be rejected")
+	}
+	if err := validateTrustedLeafCertificate(ca.Leaf); err == nil {
+		t.Error("CA certificate should be rejected")
+	}
+}
+
 // serverHandshake runs one TLS handshake over loopback TCP and returns
 // the server's handshake error.
 func serverHandshake(t *testing.T, serverConfig, clientConfig *tls.Config) error {
@@ -275,6 +334,14 @@ func serverHandshake(t *testing.T, serverConfig, clientConfig *tls.Config) error
 // CA certificate if parent is nil.
 func issueTestCert(t *testing.T, parent *tls.Certificate, extKeyUsage x509.ExtKeyUsage) tls.Certificate {
 	t.Helper()
+	if parent == nil {
+		return issueTestCertWith(t, nil, true, nil, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	}
+	return issueTestCertWith(t, parent, false, []x509.ExtKeyUsage{extKeyUsage}, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+}
+
+func issueTestCertWith(t *testing.T, parent *tls.Certificate, isCA bool, extKeyUsage []x509.ExtKeyUsage, notBefore, notAfter time.Time) tls.Certificate {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -284,20 +351,21 @@ func issueTestCert(t *testing.T, parent *tls.Certificate, extKeyUsage x509.ExtKe
 		t.Fatal(err)
 	}
 	template := &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "test " + serial.String()},
-		DNSNames:     []string{"localhost"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "test " + serial.String()},
+		DNSNames:              []string{"localhost"},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           extKeyUsage,
+		IsCA:                  isCA,
+		BasicConstraintsValid: true,
 	}
 	signer, signerKey := template, crypto.Signer(key)
-	if parent == nil {
-		template.IsCA = true
-		template.BasicConstraintsValid = true
+	if isCA {
 		template.KeyUsage |= x509.KeyUsageCertSign
-	} else {
-		template.ExtKeyUsage = []x509.ExtKeyUsage{extKeyUsage}
+	}
+	if parent != nil {
 		signer, signerKey = parent.Leaf, parent.PrivateKey.(crypto.Signer)
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, signer, &key.PublicKey, signerKey)

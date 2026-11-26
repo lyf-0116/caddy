@@ -11,23 +11,12 @@ import (
 )
 
 func TestLeafPEMLoader(t *testing.T) {
-	pl := LeafPEMLoader{Certificates: []string{`
------BEGIN CERTIFICATE-----
-MIICUTCCAfugAwIBAgIBADANBgkqhkiG9w0BAQQFADBXMQswCQYDVQQGEwJDTjEL
-MAkGA1UECBMCUE4xCzAJBgNVBAcTAkNOMQswCQYDVQQKEwJPTjELMAkGA1UECxMC
-VU4xFDASBgNVBAMTC0hlcm9uZyBZYW5nMB4XDTA1MDcxNTIxMTk0N1oXDTA1MDgx
-NDIxMTk0N1owVzELMAkGA1UEBhMCQ04xCzAJBgNVBAgTAlBOMQswCQYDVQQHEwJD
-TjELMAkGA1UEChMCT04xCzAJBgNVBAsTAlVOMRQwEgYDVQQDEwtIZXJvbmcgWWFu
-ZzBcMA0GCSqGSIb3DQEBAQUAA0sAMEgCQQCp5hnG7ogBhtlynpOS21cBewKE/B7j
-V14qeyslnr26xZUsSVko36ZnhiaO/zbMOoRcKK9vEcgMtcLFuQTWDl3RAgMBAAGj
-gbEwga4wHQYDVR0OBBYEFFXI70krXeQDxZgbaCQoR4jUDncEMH8GA1UdIwR4MHaA
-FFXI70krXeQDxZgbaCQoR4jUDncEoVukWTBXMQswCQYDVQQGEwJDTjELMAkGA1UE
-CBMCUE4xCzAJBgNVBAcTAkNOMQswCQYDVQQKEwJPTjELMAkGA1UECxMCVU4xFDAS
-BgNVBAMTC0hlcm9uZyBZYW5nggEAMAwGA1UdEwQFMAMBAf8wDQYJKoZIhvcNAQEE
-BQADQQA/ugzBrjjK9jcWnDVfGHlk3icNRq0oV7Ri32z/+HQX67aRfgZu7KWdI+Ju
-Wm7DCfrPNGVwFWUQOmsPue9rZBgO
------END CERTIFICATE-----
-`}}
+	pemFileBytes, err := os.ReadFile("../../caddytest/leafcert.pem")
+	if err != nil {
+		t.Fatalf("Unable to read the example certificate from the file: %v", err)
+	}
+
+	pl := LeafPEMLoader{Certificates: []string{string(pemFileBytes)}}
 	pl.Provision(caddy.Context{Context: context.Background()})
 
 	out, err := pl.LoadLeafCertificates()
@@ -39,11 +28,6 @@ Wm7DCfrPNGVwFWUQOmsPue9rZBgO
 		return
 	}
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: out[0].Raw})
-
-	pemFileBytes, err := os.ReadFile("../../caddytest/leafcert.pem")
-	if err != nil {
-		t.Errorf("Unable to read the example certificate from the file")
-	}
 
 	// Remove /r because windows.
 	pemFileString := strings.ReplaceAll(string(pemFileBytes), "\r\n", "\n")

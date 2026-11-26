@@ -28,6 +28,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/mholt/acmez/v3"
 	"go.uber.org/zap"
@@ -849,6 +850,18 @@ func (clientauth *ClientAuthentication) provision(ctx caddy.Context) error {
 		return fmt.Errorf("conflicting config for client authentication trust CA")
 	}
 
+	// Validate trusted leaves while provisioning so invalid certificates
+	// are rejected before the TLS config is built.
+	for _, certStr := range clientauth.TrustedLeafCerts {
+		cert, err := decodeBase64DERCert(certStr)
+		if err != nil {
+			return fmt.Errorf("parsing certificate: %v", err)
+		}
+		if err := validateTrustedLeafCertificate(cert); err != nil {
+			return err
+		}
+	}
+
 	// convert all named file paths to inline
 	if len(clientauth.TrustedCACertPEMFiles) > 0 {
 		for _, fpath := range clientauth.TrustedCACertPEMFiles {
@@ -953,6 +966,9 @@ func (clientauth *ClientAuthentication) ConfigureTLSConfig(cfg *tls.Config) erro
 			if err != nil {
 				return fmt.Errorf("parsing certificate: %v", err)
 			}
+			if err := validateTrustedLeafCertificate(clientCert); err != nil {
+				return err
+			}
 			trustedLeafCerts = append(trustedLeafCerts, clientCert)
 		}
 		clientauth.verifiers = append(clientauth.verifiers, LeafCertClientAuth{trustedLeafCerts: trustedLeafCerts})
@@ -1028,7 +1044,10 @@ func setDefaultTLSParams(cfg *tls.Config) {
 	}
 }
 
-// LeafCertClientAuth verifies the client's leaf certificate.
+// LeafCertClientAuth verifies the client's leaf certificate. The presented
+// certificate must exactly match a configured trusted leaf, be valid at
+// handshake time, be an end-entity certificate, and permit client
+// authentication.
 type LeafCertClientAuth struct {
 	LeafCertificateLoadersRaw []json.RawMessage `json:"leaf_certs_loaders,omitempty" caddy:"namespace=tls.leaf_cert_loader inline_key=loader"`
 	trustedLeafCerts          []*x509.Certificate
@@ -1050,15 +1069,20 @@ func (l *LeafCertClientAuth) Provision(ctx caddy.Context) error {
 	if err != nil {
 		return fmt.Errorf("could not parse leaf certificates loaders: %s", err.Error())
 	}
-	trustedLeafCertloaders := []LeafCertificateLoader{}
+	var trustedLeafCertloaders []LeafCertificateLoader
 	for _, loader := range val.([]any) {
 		trustedLeafCertloaders = append(trustedLeafCertloaders, loader.(LeafCertificateLoader))
 	}
-	trustedLeafCertificates := []*x509.Certificate{}
+	var trustedLeafCertificates []*x509.Certificate
 	for _, loader := range trustedLeafCertloaders {
 		certs, err := loader.LoadLeafCertificates()
 		if err != nil {
 			return fmt.Errorf("could not load leaf certificates: %s", err.Error())
+		}
+		for _, cert := range certs {
+			if err := validateTrustedLeafCertificate(cert); err != nil {
+				return err
+			}
 		}
 		trustedLeafCertificates = append(trustedLeafCertificates, certs...)
 	}
@@ -1118,11 +1142,50 @@ func (l LeafCertClientAuth) VerifyClientCertificate(rawCerts [][]byte, _ [][]*x5
 		return fmt.Errorf("can't parse the given certificate: %s", err.Error())
 	}
 
-	if slices.ContainsFunc(l.trustedLeafCerts, remoteLeafCert.Equal) {
-		return nil
+	if !slices.ContainsFunc(l.trustedLeafCerts, remoteLeafCert.Equal) {
+		return fmt.Errorf("client leaf certificate failed validation")
 	}
 
-	return fmt.Errorf("client leaf certificate failed validation")
+	// The fixed leaf certificate trust model intentionally bypasses PKI
+	// path validation, so enforce certificate validity, CA constraints, and
+	// client-auth usage directly against the leaf at handshake time.
+	now := time.Now()
+	if now.Before(remoteLeafCert.NotBefore) || now.After(remoteLeafCert.NotAfter) {
+		return fmt.Errorf("client leaf certificate is expired or not yet valid")
+	}
+	if remoteLeafCert.IsCA {
+		return fmt.Errorf("client leaf certificate is a CA certificate")
+	}
+	if !certificateSupportsClientAuth(remoteLeafCert) {
+		return fmt.Errorf("client leaf certificate is not valid for client authentication")
+	}
+
+	return nil
+}
+
+// validateTrustedLeafCertificate checks that cert can be used as a fixed
+// client leaf certificate. CA certificates are rejected because they are
+// not end-entity identities; self-signed end-entity certificates are still
+// allowed since this verifier intentionally bypasses PKI path building.
+func validateTrustedLeafCertificate(cert *x509.Certificate) error {
+	if cert.IsCA {
+		return fmt.Errorf("trusted leaf certificate %q is a CA certificate", cert.Subject)
+	}
+	if !certificateSupportsClientAuth(cert) {
+		return fmt.Errorf("trusted leaf certificate %q is not valid for client authentication", cert.Subject)
+	}
+	return nil
+}
+
+// certificateSupportsClientAuth reports whether cert is usable for TLS
+// client authentication. An empty ExtendedKeyUsage means the certificate
+// is not restricted to any particular purpose.
+func certificateSupportsClientAuth(cert *x509.Certificate) bool {
+	if len(cert.ExtKeyUsage) == 0 {
+		return true
+	}
+	return slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageClientAuth) ||
+		slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageAny)
 }
 
 // PublicKeyAlgorithm is a JSON-unmarshalable wrapper type.

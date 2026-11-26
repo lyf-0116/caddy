@@ -460,6 +460,13 @@ func TestClientAuthenticationProvision(t *testing.T) {
 				TrustedCACerts: []string{test_der_1},
 			},
 		},
+		{
+			name: "setting 'TrustedLeafCerts' to a CA certificate produces an error",
+			ca: ClientAuthentication{
+				TrustedLeafCerts: []string{test_der_1},
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
