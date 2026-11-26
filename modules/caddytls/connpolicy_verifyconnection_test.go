@@ -173,7 +173,10 @@ func TestClientAuthenticationVerifyModesNeedTrustPool(t *testing.T) {
 		{clientauth: ClientAuthentication{Mode: "verify_if_given", CARaw: customPool}, want: tls.VerifyClientCertIfGiven},
 		{clientauth: ClientAuthentication{Mode: "require_and_verify", CARaw: customPool}, want: tls.RequireAndVerifyClientCert},
 		{clientauth: ClientAuthentication{CARaw: customPool}, want: tls.RequireAndVerifyClientCert},
+		{clientauth: ClientAuthentication{Mode: "require", CARaw: customPool}, want: tls.RequireAndVerifyClientCert},
+		{clientauth: ClientAuthentication{Mode: "require", CARaw: customPool, VerifiersRaw: verifiersRaw, verifiers: verifiers}, want: tls.RequireAnyClientCert},
 		{clientauth: ClientAuthentication{Mode: "request"}, want: tls.RequestClientCert},
+		{clientauth: ClientAuthentication{Mode: "request", CARaw: customPool}, want: tls.RequestClientCert},
 		{clientauth: ClientAuthentication{Mode: "require"}, want: tls.RequireAnyClientCert},
 		{clientauth: ClientAuthentication{VerifiersRaw: verifiersRaw, verifiers: verifiers}, want: tls.RequireAnyClientCert},
 		{clientauth: ClientAuthentication{TrustedLeafCerts: []string{test_der_1}}, want: tls.RequireAnyClientCert},
@@ -198,6 +201,68 @@ func TestClientAuthenticationVerifyModesNeedTrustPool(t *testing.T) {
 		}
 		if tc.clientauth.CARaw != nil && cfg.ClientCAs == nil {
 			t.Errorf("Test %d: expected ClientCAs to be set", i)
+		}
+	}
+}
+
+func TestClientAuthenticationRequireWithTrustPoolVerifiesChain(t *testing.T) {
+	ca := issueTestCert(t, nil, 0)
+	otherCA := issueTestCert(t, nil, 0)
+	serverCert := issueTestCert(t, &ca, x509.ExtKeyUsageServerAuth)
+	trusted := issueTestCert(t, &ca, x509.ExtKeyUsageClientAuth)
+	selfSigned := issueTestCert(t, nil, x509.ExtKeyUsageClientAuth)
+	otherCACert := issueTestCert(t, &otherCA, x509.ExtKeyUsageClientAuth)
+	wrongUsage := issueTestCert(t, &ca, x509.ExtKeyUsageServerAuth)
+	expired := issueTestCertWithValidity(t, &ca, x509.ExtKeyUsageClientAuth, time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour))
+
+	caPool := x509.NewCertPool()
+	caPool.AddCert(ca.Leaf)
+
+	for _, tc := range []struct {
+		name      string
+		cert      *tls.Certificate
+		wantError bool
+	}{
+		{name: "no certificate", wantError: true},
+		{name: "trusted", cert: &trusted},
+		{name: "self-signed", cert: &selfSigned, wantError: true},
+		{name: "other CA", cert: &otherCACert, wantError: true},
+		{name: "wrong extended key usage", cert: &wrongUsage, wantError: true},
+		{name: "expired", cert: &expired, wantError: true},
+	} {
+		for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+			t.Run(tc.name+"/"+tls.VersionName(version), func(t *testing.T) {
+				// mode "require" is upgraded because a trust pool is
+				// configured and no custom verifiers are.
+				clientauth := &ClientAuthentication{
+					Mode: "require",
+					ca:   InlineCAPool{pool: caPool},
+				}
+				serverConfig := &tls.Config{Certificates: []tls.Certificate{serverCert}}
+				if err := clientauth.ConfigureTLSConfig(serverConfig); err != nil {
+					t.Fatalf("configuring TLS: %v", err)
+				}
+				if serverConfig.ClientAuth != tls.RequireAndVerifyClientCert {
+					t.Fatalf("expected require_and_verify, got %v", serverConfig.ClientAuth)
+				}
+
+				clientConfig := &tls.Config{
+					InsecureSkipVerify: true,
+					MinVersion:         version,
+					MaxVersion:         version,
+				}
+				if tc.cert != nil {
+					clientConfig.Certificates = []tls.Certificate{*tc.cert}
+				}
+
+				err := serverHandshake(t, serverConfig, clientConfig)
+				if tc.wantError && err == nil {
+					t.Fatal("expected handshake error but got none")
+				}
+				if !tc.wantError && err != nil {
+					t.Fatalf("unexpected handshake error: %v", err)
+				}
+			})
 		}
 	}
 }
@@ -274,6 +339,11 @@ func serverHandshake(t *testing.T, serverConfig, clientConfig *tls.Config) error
 // issueTestCert returns a certificate signed by parent, or a self-signed
 // CA certificate if parent is nil.
 func issueTestCert(t *testing.T, parent *tls.Certificate, extKeyUsage x509.ExtKeyUsage) tls.Certificate {
+	return issueTestCertWithValidity(t, parent, extKeyUsage, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+}
+
+// issueTestCertWithValidity is like issueTestCert, but with custom validity.
+func issueTestCertWithValidity(t *testing.T, parent *tls.Certificate, extKeyUsage x509.ExtKeyUsage, notBefore, notAfter time.Time) tls.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -287,8 +357,8 @@ func issueTestCert(t *testing.T, parent *tls.Certificate, extKeyUsage x509.ExtKe
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: "test " + serial.String()},
 		DNSNames:     []string{"localhost"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 	}
 	signer, signerKey := template, crypto.Signer(key)

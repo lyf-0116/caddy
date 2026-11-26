@@ -692,7 +692,7 @@ type ClientAuthentication struct {
 	// Mode | Description
 	// -----|---------------
 	// `request` | Ask clients for a certificate, but allow even if there isn't one; do not verify it
-	// `require` | Require clients to present a certificate, but do not verify it
+	// `require` | Require clients to present a certificate; do not verify it unless a trust pool is configured without verifiers, in which case it is upgraded to `require_and_verify`
 	// `verify_if_given` | Ask clients for a certificate; allow even if there isn't one, but verify it if there is
 	// `require_and_verify` | Require clients to present a valid certificate that is verified
 	//
@@ -702,6 +702,14 @@ type ClientAuthentication struct {
 	//
 	// The default mode is `require_and_verify` if a trust pool is
 	// provided; otherwise, the default mode is `require`.
+	//
+	// If `require` is explicitly set along with a trust pool, but no
+	// verifiers are configured, the trust pool would otherwise only be
+	// sent to clients as a hint and presented certificates would not be
+	// verified at all. To avoid that unsafe ambiguity, such a config is
+	// upgraded to `require_and_verify`. Use `request` (or configure a
+	// verifier that performs its own checks) if you intentionally want
+	// to solicit client certificates without verifying their chains.
 	Mode string `json:"mode,omitempty"`
 
 	existingVerifyPeerCert func([][]byte, [][]*x509.Certificate) error
@@ -720,6 +728,10 @@ type ClientAuthentication struct {
 // If `mode` is not provided, it defaults to `require_and_verify` if `trust_pool` is provided.
 // Otherwise, it defaults to `require`. The `verify_if_given` and `require_and_verify` modes
 // need a `trust_pool`; use `trust_pool system` to verify against the system roots.
+//
+// To avoid silently treating a trust pool as only a hint, an explicit `require` mode with a
+// trust pool and no verifiers is upgraded to `require_and_verify`. If you intentionally want
+// to request certificates without verifying them, use `mode request` or configure a verifier.
 func (ca *ClientAuthentication) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	for d.NextArg() {
 		// consume any tokens on the same line, if any.
@@ -907,29 +919,57 @@ func (clientauth *ClientAuthentication) ConfigureTLSConfig(cfg *tls.Config) erro
 		return nil
 	}
 
+	hasTrustPool := clientauth.hasTrustPool()
+	hasVerifiers := clientauth.hasVerifiers()
+
 	// enforce desired mode of client authentication
-	if len(clientauth.Mode) > 0 {
-		switch clientauth.Mode {
-		case "request":
-			cfg.ClientAuth = tls.RequestClientCert
-		case "require":
-			cfg.ClientAuth = tls.RequireAnyClientCert
-		case "verify_if_given":
-			cfg.ClientAuth = tls.VerifyClientCertIfGiven
-		case "require_and_verify":
-			cfg.ClientAuth = tls.RequireAndVerifyClientCert
-		default:
-			return fmt.Errorf("client auth mode not recognized: %s", clientauth.Mode)
-		}
-	} else {
+	mode := clientauth.Mode
+	if mode == "" {
 		// otherwise, set a safe default mode
-		if len(clientauth.TrustedCACerts) > 0 ||
-			len(clientauth.TrustedCACertPEMFiles) > 0 ||
-			clientauth.CARaw != nil || clientauth.ca != nil {
-			cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		if hasTrustPool {
+			mode = "require_and_verify"
 		} else {
-			cfg.ClientAuth = tls.RequireAnyClientCert
+			mode = "require"
 		}
+	}
+
+	// An explicit `require` with a trust pool but no verifiers is ambiguous:
+	// the CA pool is advertised to clients, but nothing checks the certificate
+	// they present. Operators who intend to delegate verification (for example,
+	// to an upstream proxy) must say so explicitly by using `request`, or by
+	// providing a verifier that performs their own checks. Otherwise, treat the
+	// configured CA pool as intended for verification.
+	if mode == "require" && hasTrustPool && !hasVerifiers {
+		mode = "require_and_verify"
+		caddy.Log().Named("tls.connection_policy").Warn(
+			"client_auth mode 'require' with a trust pool and no verifiers was upgraded to 'require_and_verify' so client certificates are verified; use mode 'request' or configure a verifier if you intentionally do not want chain verification",
+			zap.Bool("upgraded", true),
+		)
+	}
+
+	switch mode {
+	case "request":
+		cfg.ClientAuth = tls.RequestClientCert
+	case "require":
+		cfg.ClientAuth = tls.RequireAnyClientCert
+	case "verify_if_given":
+		cfg.ClientAuth = tls.VerifyClientCertIfGiven
+	case "require_and_verify":
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	default:
+		return fmt.Errorf("client auth mode not recognized: %s", mode)
+	}
+
+	// A non-verifying mode accepts any certificate the client presents. Make
+	// that explicit at startup, otherwise a configured trust pool can look
+	// like it is being enforced when it is only being advertised.
+	if cfg.ClientAuth == tls.RequestClientCert || cfg.ClientAuth == tls.RequireAnyClientCert {
+		caddy.Log().Named("tls.connection_policy").Warn(
+			"client certificate chain will not be verified",
+			zap.String("mode", mode),
+			zap.Bool("trust_pool_configured", hasTrustPool),
+			zap.Bool("verifiers_configured", hasVerifiers),
+		)
 	}
 
 	// without ClientCAs, Go verifies client certs against the system roots
@@ -962,6 +1002,24 @@ func (clientauth *ClientAuthentication) ConfigureTLSConfig(cfg *tls.Config) erro
 	clientauth.existingVerifyPeerCert = cfg.VerifyPeerCertificate
 	cfg.VerifyConnection = clientauth.verifyConnection
 	return nil
+}
+
+// hasTrustPool reports whether a trust pool was configured, regardless of
+// whether it has been provisioned into clientauth.ca yet.
+func (clientauth *ClientAuthentication) hasTrustPool() bool {
+	return clientauth.ca != nil ||
+		clientauth.CARaw != nil ||
+		len(clientauth.TrustedCACerts) > 0 ||
+		len(clientauth.TrustedCACertPEMFiles) > 0
+}
+
+// hasVerifiers reports whether any client certificate verifiers were
+// configured. Verifier modules are loaded by the connection policy after
+// ConfigureTLSConfig is called, so check the raw config as well.
+func (clientauth *ClientAuthentication) hasVerifiers() bool {
+	return len(clientauth.verifiers) > 0 ||
+		len(clientauth.VerifiersRaw) > 0 ||
+		len(clientauth.TrustedLeafCerts) > 0
 }
 
 // verifyConnection is for use as a tls.Config.VerifyConnection callback
