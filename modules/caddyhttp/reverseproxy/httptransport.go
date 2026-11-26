@@ -791,6 +791,14 @@ type TLSConfig struct {
 	// The list of elliptic curves to support. Caddy's
 	// defaults are modern and secure.
 	Curves []string `json:"curves,omitempty"`
+
+	// Revocation configures checking the upstream server certificate for
+	// revocation via CRL (primary) and optionally OCSP. It is disabled by
+	// default; set "enabled": true (or use the `tls_revocation` Caddyfile
+	// block) to enable it. A confirmed-revoked upstream certificate always
+	// fails the handshake; when revocation information is unavailable, the
+	// configured failure policy decides whether to fail closed or open.
+	Revocation *caddytls.RevocationConfig `json:"revocation,omitempty"`
 }
 
 // MakeTLSClientConfig returns a tls.Config usable by a client to a backend.
@@ -903,6 +911,24 @@ func (t *TLSConfig) MakeTLSClientConfig(ctx caddy.Context) (*tls.Config, error) 
 		if _, ok := curvesAdded[curveID]; !ok {
 			curvesAdded[curveID] = struct{}{}
 			cfg.CurvePreferences = append(cfg.CurvePreferences, curveID)
+		}
+	}
+
+	// Revocation checking of the upstream server certificate. Only attach
+	// the hook when explicitly enabled so an absent config leaves the
+	// standard library behavior untouched.
+	if t.Revocation != nil && t.Revocation.Enabled {
+		if err := t.Revocation.Provision(ctx); err != nil {
+			return nil, fmt.Errorf("provisioning upstream revocation config: %w", err)
+		}
+		previousVerifyConnection := cfg.VerifyConnection
+		cfg.VerifyConnection = func(state tls.ConnectionState) error {
+			if previousVerifyConnection != nil {
+				if err := previousVerifyConnection(state); err != nil {
+					return err
+				}
+			}
+			return t.Revocation.VerifyConnectionState(state)
 		}
 	}
 

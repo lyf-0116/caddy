@@ -1064,6 +1064,15 @@ func (h *Handler) FinalizeUnmarshalCaddyfile(helper httpcaddyfile.Helper) error 
 //	    tls_trust_pool <module> {
 //	        ...
 //	    }
+//	    tls_revocation {
+//	        enabled            [on|off]
+//	        timeout            <duration>
+//	        cache_duration     <duration>
+//	        failure_policy     [fail_closed|fail_open]
+//	        crl_url            <url>...
+//	        crl_file           <path>...
+//	        ocsp               [on|off]
+//	    }
 //	    tls_server_name <sni>
 //	    tls_renegotiation <level>
 //	    tls_except_ports <ports...>
@@ -1248,6 +1257,19 @@ func (h *HTTPTransport) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				h.TLS = new(TLSConfig)
 			}
 			h.TLS.Curves = args
+
+		case "tls_revocation":
+			if h.TLS == nil {
+				h.TLS = new(TLSConfig)
+			}
+			revocationCfg := new(caddytls.RevocationConfig)
+			// the directive's presence is an explicit opt-in; an
+			// `enabled off` token inside the block can disable it
+			revocationCfg.Enabled = true
+			if err := revocationCfg.UnmarshalCaddyfile(d.NewFromNextSegment()); err != nil {
+				return err
+			}
+			h.TLS.Revocation = revocationCfg
 
 		case "tls_timeout":
 			if !d.NextArg() {

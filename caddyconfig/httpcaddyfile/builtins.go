@@ -95,6 +95,15 @@ func parseBind(h Helper) ([]ConfigValue, error) {
 //	        trust_pool             <module_name> [...]
 //	        trusted_leaf_cert      <base64_der>
 //	        trusted_leaf_cert_file <filename>
+//	        revocation {
+//	            enabled            [on|off]
+//	            timeout            <duration>
+//	            cache_duration     <duration>
+//	            failure_policy     [fail_closed|fail_open]
+//	            crl_url            <url>...
+//	            crl_file           <path>...
+//	            ocsp               [on|off]
+//	        }
 //	    }
 //	    alpn                          <values...>
 //	    load                          <paths...>

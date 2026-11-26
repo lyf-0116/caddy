@@ -687,6 +687,14 @@ type ClientAuthentication struct {
 
 	verifiers []ClientCertificateVerifier
 
+	// Configures revocation checking (CRL, and optionally OCSP) of
+	// presented client certificates. It is disabled by default; set
+	// "enabled": true (or use the `revocation` Caddyfile block) to turn
+	// it on. A confirmed-revoked certificate is always rejected; when
+	// revocation status cannot be determined, the configured failure
+	// policy decides whether to reject or allow.
+	Revocation *RevocationConfig `json:"revocation,omitempty"`
+
 	// The mode for authenticating the client. Allowed values are:
 	//
 	// Mode | Description
@@ -715,6 +723,15 @@ type ClientAuthentication struct {
 //			...
 //		}
 //		verifier               <module>
+//		revocation {
+//			enabled            [on|off]
+//			timeout            <duration>
+//			cache_duration     <duration>
+//			failure_policy     [fail_closed|fail_open]
+//			crl_url            <url>...
+//			crl_file           <path>...
+//			ocsp               [on|off]
+//		}
 //	}
 //
 // If `mode` is not provided, it defaults to `require_and_verify` if `trust_pool` is provided.
@@ -806,6 +823,15 @@ func (ca *ClientAuthentication) UnmarshalCaddyfile(d *caddyfile.Dispenser) error
 				return d.Errf("module '%s' is not a caddytls.ClientCertificateVerifier", modID)
 			}
 			ca.VerifiersRaw = append(ca.VerifiersRaw, caddyconfig.JSONModuleObject(unm, "verifier", vType, nil))
+		case "revocation":
+			revocationCfg := new(RevocationConfig)
+			// writing a `revocation` block is an explicit opt-in; an
+			// `enabled off` token inside can still turn it back off
+			revocationCfg.Enabled = true
+			if err := revocationCfg.UnmarshalCaddyfile(d.NewFromNextSegment()); err != nil {
+				return d.WrapErr(err)
+			}
+			ca.Revocation = revocationCfg
 		default:
 			return d.Errf("unknown subdirective for client_auth: %s", subdir)
 		}
@@ -847,6 +873,14 @@ func convertPEMFilesToDER(filename string) ([]string, error) {
 func (clientauth *ClientAuthentication) provision(ctx caddy.Context) error {
 	if len(clientauth.CARaw) > 0 && (len(clientauth.TrustedCACerts) > 0 || len(clientauth.TrustedCACertPEMFiles) > 0) {
 		return fmt.Errorf("conflicting config for client authentication trust CA")
+	}
+
+	// revocation is a plain nested config (not a loaded module), so
+	// initialize its logger, client, cache, and policy here
+	if clientauth.Revocation != nil {
+		if err := clientauth.Revocation.Provision(ctx); err != nil {
+			return fmt.Errorf("provisioning client certificate revocation checker: %w", err)
+		}
 	}
 
 	// convert all named file paths to inline
@@ -896,7 +930,8 @@ func (clientauth ClientAuthentication) Active() bool {
 		len(clientauth.TrustedLeafCerts) > 0 || // TODO: DEPRECATED
 		len(clientauth.VerifiersRaw) > 0 ||
 		len(clientauth.Mode) > 0 ||
-		clientauth.CARaw != nil || clientauth.ca != nil
+		clientauth.CARaw != nil || clientauth.ca != nil ||
+		(clientauth.Revocation != nil && clientauth.Revocation.Enabled)
 }
 
 // ConfigureTLSConfig sets up cfg to enforce clientauth's configuration.
@@ -992,6 +1027,13 @@ func (clientauth *ClientAuthentication) verifyConnection(cs tls.ConnectionState)
 		if err := verifier.VerifyClientCertificate(rawCerts, cs.VerifiedChains); err != nil {
 			return err
 		}
+	}
+
+	// CRL/OCSP revocation check. Nil-safe and a no-op unless explicitly
+	// enabled; distinguishes confirmed revocation from unavailable status
+	// according to the configured failure policy.
+	if err := clientauth.Revocation.VerifyConnectionState(cs); err != nil {
+		return err
 	}
 	return nil
 }
