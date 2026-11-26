@@ -72,6 +72,7 @@ var defaultDirectiveOrder = []string{
 	"try_files",
 
 	// middleware handlers; some wrap responses
+	"rate_limit",
 	"basicauth", // TODO: deprecated, renamed to basic_auth
 	"basic_auth",
 	"forward_auth",
